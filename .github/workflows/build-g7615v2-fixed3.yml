@@ -1,0 +1,285 @@
+name: Build G7615V2 Initramfs (WiFi) FIXED3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android "$AGENT_TOOLSDIRECTORY"
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            mkisofs ninja-build p7zip patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: Install board DTS and profile
+        run: |
+          # 1) V2 DTS (from your local draft)
+          cp files/zx279133-zte-g7615v2.dts \
+             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-g7615v2.dts
+
+          # 2) V2 device profile (the newer pon-onus.mk with Device/zte_g7615v2)
+          cp files/pon-onus.mk target/linux/zte/image/pon-onus.mk
+
+          # 3) Sanity check: profile must define zte_g7615v2
+          grep -q 'define Device/zte_g7615v2' target/linux/zte/image/pon-onus.mk
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config
+        run: |
+          {
+            echo 'CONFIG_TARGET_zte=y'
+            echo 'CONFIG_TARGET_zte_zx279133=y'
+            echo 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615v2=y'
+            echo 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y'
+            echo 'CONFIG_TARGET_INITRAMFS_COMPRESSION_GZIP=y'
+            echo 'CONFIG_PACKAGE_kmod-mt7915e=y'
+            echo 'CONFIG_PACKAGE_kmod-mt7916-firmware=y'
+            echo 'CONFIG_PACKAGE_zte-mtwifi-support=y'
+            echo 'CONFIG_PACKAGE_wpad-openssl=y'
+            echo 'CONFIG_PACKAGE_iw=y'
+            echo 'CONFIG_PACKAGE_pciutils=y'
+            echo 'CONFIG_PACKAGE_ethtool=y'
+          } > .config
+          make defconfig
+          echo "=== verify key config ==="
+          grep -E 'DEVICE_zte_g7615v2|INITRAMFS|kmod-mt7915e|mt7916-firmware|zte-mtwifi-support|wpad-openssl' .config
+          echo "=== check all requested packages survived defconfig ==="
+          for p in kmod-mt7915e kmod-mt7916-firmware zte-mtwifi-support wpad-openssl iw pciutils ethtool; do
+            grep -q "CONFIG_PACKAGE_${p}=y" .config || echo "WARNING: $p not in .config"
+          done
+
+      - name: Download sources
+        run: make download -j8 || make download -j1
+
+      - name: Patch all possible netdevice headers for external cfg80211
+        run: |
+          set -e
+
+          echo "=== Prepare target kernel source ==="
+          make target/linux/prepare V=s
+          KDIR=$(find build_dir -maxdepth 4 -type d -path '*/linux-zte_zx279133/linux-*' ! -name '*.orig' | head -n1)
+          echo "KDIR=[$KDIR]"
+          [ -n "$KDIR" ] || { echo "FATAL: target kernel source dir not found"; find build_dir -maxdepth 4 -type d -path '*linux-zte_zx279133*'; exit 1; }
+
+          echo "=== Scan and patch every netdevice.h under build_dir and staging_dir ==="
+          find build_dir staging_dir -type f -path '*/include/linux/netdevice.h' -print0 > /tmp/netdevice_headers.list
+          echo "candidate netdevice.h count:"
+          tr '\000' '\n' < /tmp/netdevice_headers.list | wc -l
+
+          python3 - /tmp/netdevice_headers.list <<'PY'
+          import os
+          import sys
+
+          list_path = sys.argv[1]
+          marker = '#if 1 /* G7615V2: expose ieee80211_ptr to backports cfg80211 */'
+          raw = open(list_path, 'rb').read()
+
+          patched = []
+          already = []
+          for item in raw.split(b'\0'):
+              if not item:
+                  continue
+              path = os.fsdecode(item)
+              if not os.path.isfile(path):
+                  continue
+              try:
+                  with open(path, 'r', encoding='utf-8', errors='surrogateescape') as f:
+                      lines = f.readlines()
+              except Exception:
+                  continue
+
+              matches = [
+                  i for i, line in enumerate(lines)
+                  if 'struct wireless_dev' in line and 'ieee80211_ptr;' in line
+              ]
+              if not matches:
+                  continue
+
+              changed = False
+              touched = False
+              for idx in matches:
+                  if any(marker in x for x in lines[max(0, idx - 14):idx + 1]):
+                      touched = True
+                      continue
+
+                  guard = None
+                  for j in range(idx - 1, max(-1, idx - 16), -1):
+                      s = lines[j].lstrip()
+                      if s.startswith('#if') and 'CONFIG_CFG80211' in s:
+                          guard = j
+                          break
+
+                  if guard is None:
+                      print('INFO: no CFG80211 guard near field:', path)
+                      continue
+
+                  print('patch:', path)
+                  print('  before:', lines[guard].rstrip())
+                  lines[guard] = marker + '\n'
+                  print('  after :', lines[guard].rstrip())
+                  changed = True
+                  touched = True
+
+              if changed:
+                  with open(path, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                      f.writelines(lines)
+                  patched.append(path)
+              elif touched:
+                  already.append(path)
+
+          print('=== patched files ===')
+          for p in patched:
+              print(p)
+          print('=== already marked files ===')
+          for p in already:
+              print(p)
+          if not patched and not already:
+              raise SystemExit('FATAL: no netdevice.h containing ieee80211_ptr was found')
+          PY
+
+          echo "=== KDIR netdevice.h after scan-patch ==="
+          grep -n -B6 -A3 'ieee80211_ptr;' "$KDIR/include/linux/netdevice.h" || true
+
+          echo "=== Prepare mac80211 source tree ==="
+          make package/kernel/mac80211/prepare V=s
+          BD=$(find build_dir -maxdepth 5 -type d -path '*mac80211-regular/backports-*' ! -name '*.orig' | head -n1)
+          echo "BD=[$BD]"
+          [ -n "$BD" ] || { echo "FATAL: backports source dir not found"; find build_dir -maxdepth 5 -type d -iname '*backports*'; exit 1; }
+
+          echo "=== wireless_nlevent_flush BEFORE ==="
+          grep -rn 'wireless_nlevent_flush();' "$BD/net/wireless" || true
+
+          # Kernel 7.3.7 declares wireless_nlevent_flush(struct net *net).
+          sed -i 's/wireless_nlevent_flush();/wireless_nlevent_flush(dev_net(dev));/g' "$BD/net/wireless/core.c"
+
+          echo "=== wireless_nlevent_flush AFTER ==="
+          grep -rn 'wireless_nlevent_flush' "$BD/net/wireless/core.c" || true
+
+          echo "=== sanity checks ==="
+          grep -q '#if 1 /\* G7615V2: expose ieee80211_ptr to backports cfg80211 \*/' "$KDIR/include/linux/netdevice.h" || {
+            echo "FATAL: KDIR netdevice.h was not marked"
+            exit 1
+          }
+          if grep -q 'wireless_nlevent_flush();' "$BD/net/wireless/core.c"; then
+            echo "FATAL: old wireless_nlevent_flush() call still exists"
+            exit 1
+          fi
+          echo "OK: all netdevice header candidates scanned and patched"
+
+      - name: Verify compatibility patch before build
+        run: |
+          set -e
+          KDIR=$(find build_dir -maxdepth 4 -type d -path '*/linux-zte_zx279133/linux-*' ! -name '*.orig' | head -n1)
+          BD=$(find build_dir -maxdepth 5 -type d -path '*mac80211-regular/backports-*' ! -name '*.orig' | head -n1)
+          echo "KDIR=[$KDIR]"
+          echo "BD=[$BD]"
+          [ -n "$KDIR" ] || { echo "FATAL: kernel source dir missing"; exit 1; }
+          [ -n "$BD" ] || { echo "FATAL: backports source dir missing"; exit 1; }
+
+          echo "=== verify all netdevice headers with ieee80211_ptr are marked ==="
+          find build_dir staging_dir -type f -path '*/include/linux/netdevice.h' -print0 > /tmp/netdevice_headers_verify.list
+          python3 - /tmp/netdevice_headers_verify.list <<'PY'
+          import os
+          import sys
+
+          list_path = sys.argv[1]
+          marker = '#if 1 /* G7615V2: expose ieee80211_ptr to backports cfg80211 */'
+          raw = open(list_path, 'rb').read()
+          found = []
+          missing = []
+
+          for item in raw.split(b'\0'):
+              if not item:
+                  continue
+              path = os.fsdecode(item)
+              if not os.path.isfile(path):
+                  continue
+              try:
+                  with open(path, 'r', encoding='utf-8', errors='surrogateescape') as f:
+                      data = f.read()
+              except Exception:
+                  continue
+              if 'ieee80211_ptr;' not in data:
+                  continue
+              if marker in data:
+                  found.append(path)
+                  continue
+
+              lines = data.splitlines()
+              guarded = False
+              for i, line in enumerate(lines):
+                  if 'struct wireless_dev' in line and 'ieee80211_ptr;' in line:
+                      for j in range(i - 1, max(-1, i - 16), -1):
+                          s = lines[j].lstrip()
+                          if s.startswith('#if') and 'CONFIG_CFG80211' in s:
+                              guarded = True
+                              break
+              if guarded:
+                  missing.append(path)
+
+          print('marked files:', len(found))
+          for p in found:
+              print('  OK', p)
+          if missing:
+              print('unmarked guarded files:', len(missing))
+              for p in missing:
+                  print('  MISSING', p)
+              raise SystemExit('FATAL: some guarded netdevice.h with ieee80211_ptr are unmarked')
+          if not found:
+              raise SystemExit('FATAL: no marked netdevice.h found')
+          PY
+
+          if grep -q 'wireless_nlevent_flush();' "$BD/net/wireless/core.c"; then
+            echo "FATAL: wireless_nlevent_flush patch is missing before build"
+            grep -n 'wireless_nlevent_flush' "$BD/net/wireless/core.c" || true
+            exit 1
+          fi
+          echo "OK: compatibility patch still present immediately before build"
+
+      - name: Build
+        run: make -j2 V=s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          ls -lh bin/targets/zte/zx279133/ || true
+          cp bin/targets/zte/zx279133/*g7615v2*initramfs*.itb artifacts/ 2>/dev/null || true
+          cp bin/targets/zte/zx279133/*g7615v2*squashfs-sysupgrade.bin artifacts/ 2>/dev/null || true
+          echo "=== artifacts ==="
+          ls -lh artifacts/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: g7615v2-wifi
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
