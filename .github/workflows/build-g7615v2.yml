@@ -1,0 +1,100 @@
+name: Build G7615V2 Initramfs (WiFi)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android "$AGENT_TOOLSDIRECTORY"
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            mkisofs ninja-build p7zip patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: Install board DTS and profile
+        run: |
+          # 1) V2 DTS (from your local draft)
+          cp files/zx279133-zte-g7615v2.dts \
+             target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-zte-g7615v2.dts
+
+          # 2) V2 device profile (the newer pon-onus.mk with Device/zte_g7615v2)
+          cp files/pon-onus.mk target/linux/zte/image/pon-onus.mk
+
+          # 3) Sanity check: profile must define zte_g7615v2
+          grep -q 'define Device/zte_g7615v2' target/linux/zte/image/pon-onus.mk
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config
+        run: |
+          {
+            echo 'CONFIG_TARGET_zte=y'
+            echo 'CONFIG_TARGET_zte_zx279133=y'
+            echo 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615v2=y'
+            echo 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y'
+            echo 'CONFIG_TARGET_INITRAMFS_COMPRESSION_GZIP=y'
+            echo 'CONFIG_PACKAGE_kmod-mt7915e=y'
+            echo 'CONFIG_PACKAGE_kmod-mt7916-firmware=y'
+            echo 'CONFIG_PACKAGE_zte-mtwifi-support=y'
+            echo 'CONFIG_PACKAGE_wpad-openssl=y'
+            echo 'CONFIG_PACKAGE_iw=y'
+            echo 'CONFIG_PACKAGE_pciutils=y'
+            echo 'CONFIG_PACKAGE_ethtool=y'
+          } > .config
+          make defconfig
+          echo "=== verify key config ==="
+          grep -E 'DEVICE_zte_g7615v2|INITRAMFS|kmod-mt7915e|mt7916-firmware|zte-mtwifi-support|wpad-openssl' .config
+          echo "=== check all requested packages survived defconfig ==="
+          for p in kmod-mt7915e kmod-mt7916-firmware zte-mtwifi-support wpad-openssl iw pciutils ethtool; do
+            grep -q "CONFIG_PACKAGE_${p}=y" .config || echo "WARNING: $p not in .config"
+          done
+
+      - name: Download sources
+        run: make download -j8 || make download -j1
+
+      - name: Build
+        run: make -j2 V=s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          ls -lh bin/targets/zte/zx279133/ || true
+          cp bin/targets/zte/zx279133/*g7615v2*initramfs*.itb artifacts/ 2>/dev/null || true
+          cp bin/targets/zte/zx279133/*g7615v2*squashfs-sysupgrade.bin artifacts/ 2>/dev/null || true
+          echo "=== artifacts ==="
+          ls -lh artifacts/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: g7615v2-wifi
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
