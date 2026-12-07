@@ -3,7 +3,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -0,0 +1,1737 @@
+@@ -0,0 +1,1750 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/dma-mapping.h>
@@ -796,6 +796,10 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +			bool lan_dsa_active;
 +			u8 source_port = (word1 >> 16) & 0x3f;
 +
++			if (eth->lan_queue_force_primary && net_ratelimit())
++				netdev_info(ndev, "LAN1FIX rx q=%u src_port=%u\n",
++					    queue, source_port);
++
 +			if (eth->multi_port_mode) {
 +				if (source_port == eth->primary_hw_port) {
 +					rx_ndev = eth->ndev;
@@ -820,6 +824,15 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +				} else {
 +					rx_ndev = eth->ndev;
 +				}
++
++				/* G7615V2: the 2.5G primary port frames arrive on
++				 * LAN queues 0..7 but the PPU source_port tag can
++				 * mislabel them as PON/phys ports. Route every
++				 * LAN-queue frame to the primary netdev (lan1).
++				 */
++				if (eth->lan_queue_force_primary &&
++				    queue < ZX279133_LAN_RX_QUEUE_COUNT)
++					rx_ndev = eth->ndev;
 +
 +				if (!rx_ndev || !netif_running(rx_ndev)) {
 +					if (rx_ndev)
@@ -2633,7 +2646,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +};
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -0,0 +1,866 @@
+@@ -0,0 +1,869 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -2987,6 +3000,9 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +			if (!of_property_read_u32(dev->of_node,
 +						  "zte,primary-hw-port", &prop_val))
 +				eth->primary_hw_port = prop_val;
++			eth->lan_queue_force_primary =
++				of_property_read_bool(dev->of_node,
++						      "zte,lan-queue-force-primary");
 +		} else {
 +			eth->primary_xmac_index = 1;
 +			eth->primary_hw_port = 6;

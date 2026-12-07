@@ -129,6 +129,7 @@
 &nppt {
 	label = "lan1";
 	phy-handle = <&rtl8221b>;
+	zte,lan-queue-force-primary;
 };
 
 &direct_ge_ports {
