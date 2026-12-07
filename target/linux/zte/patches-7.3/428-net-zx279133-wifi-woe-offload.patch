@@ -5836,7 +5836,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #include "zx279133-qos.h"
  #include "zx279133-seddr.h"
  
-@@ -1212,6 +1213,39 @@
+@@ -1212,6 +1213,40 @@
  	bool xpcs_runtime_held;
  	bool tx_stopping;
  	bool ptp_agc_prepared;
@@ -5846,6 +5846,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	bool wifi_woe_hw_active;
 +	bool wifi_woe_ppu_armed;
 +	bool wifi_red_relaxed;
++	bool lan_queue_force_primary;
 +	u32 wifi_red_saved[3];
 +	bool wifi_reorder_enabled;
 +	u32 wifi_reorder_max_baids;
@@ -6931,7 +6932,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
  						    queue, page, data, len,
  						    word1, desc, stats))
-@@ -1333,8 +1351,95 @@
+@@ -1333,8 +1351,104 @@
  			struct net_device *rx_ndev = ndev;
  			bool lan_dsa_active;
  			u8 source_port = (word1 >> 16) & 0x3f;
@@ -7026,6 +7027,15 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +				skb->zte_wifi_punted = 1;
 +				zx279133_wifi_note_punt(eth, source_port);
 +			} else if (eth->multi_port_mode) {
++				/* G7615V2: LAN-queue frames can carry a wrong PPU
++				 * source_port tag (0/6 = PON) while actually being
++				 * 2.5G LAN1 RX frames. Bypass the source_port table
++				 * entirely for LAN queues so they are not dropped
++				 * when PON is down. */
++				if (eth->lan_queue_force_primary &&
++				    queue < ZX279133_LAN_RX_QUEUE_COUNT)
++					rx_ndev = eth->ndev;
++				else
  				if (source_port == eth->primary_hw_port) {
  					rx_ndev = eth->ndev;
  				} else if (source_port == 4) {
@@ -7202,7 +7212,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	if (eth->multi_port_mode) {
  		int p;
  		u32 val;
-@@ -1839,6 +1840,9 @@
+@@ -1839,6 +1840,12 @@
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
  		return ret;
@@ -7210,6 +7220,9 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 +	if (ret)
 +		return ret;
  	ret = zx279133_ptp_init(eth);
++	eth->lan_queue_force_primary =
++		of_property_read_bool(dev->of_node,
++				      "zte,lan-queue-force-primary");
  	if (ret)
  		return dev_err_probe(dev, ret, "failed to register PHC\n");
 @@ -2038,7 +2042,25 @@
