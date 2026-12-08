@@ -91,6 +91,38 @@ jobs:
       - name: Build
         run: make -j2 V=s
 
+      - name: Verify images fit flash partitions
+        run: |
+          set -euo pipefail
+          BIN=$(ls bin/targets/zte/zx279133/*g7615v2*squashfs-sysupgrade.bin | head -1)
+          echo "=== sysupgrade archive ==="
+          echo "$BIN"
+          stat -c '%s bytes total' "$BIN"
+          rm -rf /tmp/su && mkdir -p /tmp/su
+          tar -xf "$BIN" -C /tmp/su
+          echo "=== archive members ==="
+          find /tmp/su -type f -printf '%10s  %p\n' | sort -n
+          K=$(find /tmp/su -type f -name kernel | head -1)
+          R=$(find /tmp/su -type f -name rootfs | head -1)
+          if [ -z "$K" ] || [ -z "$R" ]; then
+            echo "FATAL: kernel/rootfs not found inside sysupgrade archive"; exit 1
+          fi
+          KS=$(stat -c%s "$K"); RS=$(stat -c%s "$R")
+          echo "kernel FIT : $((KS/1024)) KiB  (mtd6 kernel @0x01700000, 16 MiB hard limit)"
+          echo "rootfs     : $((RS/1024)) KiB  (mtd7 ubi @0x02700000, 216 MiB hard limit)"
+          if [ "$KS" -gt 16384 ]; then
+            echo "FATAL: kernel FIT $((KS/1024)) KiB > 16384 KiB, it would run past 0x02700000 into ubi -> brick"; exit 1
+          fi
+          if [ "$KS" -gt 14336 ]; then echo "WARNING: kernel FIT > 14 MiB, close to the 16 MiB wall"; fi
+          if [ "$RS" -gt 209715200 ]; then
+            echo "FATAL: rootfs $((RS/1024)) KiB > 200 MiB, UBI has only 216 MiB -> brick risk"; exit 1
+          fi
+          if [ "$RS" -gt 157286400 ]; then echo "WARNING: rootfs > 150 MiB, rootfs_data overlay gets squeezed"; fi
+          for f in bin/targets/zte/zx279133/*g7615v2*initramfs*.itb; do
+            [ -e "$f" ] && echo "initramfs (RAM boot only, not flashed): $(stat -c%s "$f") bytes"
+          done
+          echo "OK: images fit the fixed partition layout (kernel 16 MiB / ubi 216 MiB)"
+
       - name: Collect artifacts
         run: |
           mkdir -p artifacts
