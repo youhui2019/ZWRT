@@ -72,6 +72,8 @@ jobs:
             echo 'CONFIG_PACKAGE_kmod-zte-direct-ge=y'
             echo 'CONFIG_PACKAGE_kmod-zte-fnoffload=y'
             echo 'CONFIG_ZTE_NPU_VLAN_OFFLOAD=y'
+            echo 'CONFIG_BUSYBOX_CONFIG_DEVMEM=y'
+            echo 'CONFIG_KERNEL_DEVMEM=y'
           } > .config
           make defconfig
           echo "=== verify key config ==="
@@ -84,6 +86,17 @@ jobs:
             grep -q "CONFIG_PACKAGE_${p}=y" .config || { echo "FATAL: $p missing from .config"; exit 1; }
           done
           echo "OK: NPU + flowtable offload selected"
+
+      - name: Enable kernel /dev/mem (RAM-boot register diagnostics only)
+        run: |
+          set -e
+          F=target/linux/generic/config-7.3
+          sed -i 's/^# CONFIG_DEVMEM is not set/CONFIG_DEVMEM=y/' "$F"
+          sed -i 's/^CONFIG_IO_STRICT_DEVMEM=y/# CONFIG_IO_STRICT_DEVMEM is not set/' "$F"
+          echo "=== DEVMEM state ==="
+          grep -nE 'DEVMEM' "$F"
+          grep -q '^CONFIG_DEVMEM=y' "$F" || { echo "FATAL: DEVMEM not enabled in kernel config"; exit 1; }
+          echo "OK: /dev/mem will exist in this image (never flashed: RAM boot use only)"
 
       - name: Download sources
         run: make download -j8 || make download -j1
