@@ -67,14 +67,23 @@ jobs:
             echo 'CONFIG_PACKAGE_iw=y'
             echo 'CONFIG_PACKAGE_pciutils=y'
             echo 'CONFIG_PACKAGE_ethtool=y'
+            echo 'CONFIG_PACKAGE_kmod-zte-npu=y'
+            echo 'CONFIG_PACKAGE_kmod-zte-npu-pon=y'
+            echo 'CONFIG_PACKAGE_kmod-zte-direct-ge=y'
+            echo 'CONFIG_PACKAGE_kmod-zte-fnoffload=y'
+            echo 'CONFIG_ZTE_NPU_VLAN_OFFLOAD=y'
           } > .config
           make defconfig
           echo "=== verify key config ==="
           grep -E 'DEVICE_zte_g7615v2|INITRAMFS|kmod-mt7915e|mt7916-firmware|zte-mtwifi-support|wpad-openssl' .config
+          echo "=== NPU / offload must be present (hardware NAT for 2.5G) ==="
+          grep -E 'CONFIG_PACKAGE_kmod-zte-(npu|npu-pon|direct-ge|fnoffload)=|CONFIG_ZTE_NPU_VLAN_OFFLOAD=' .config
           echo "=== check all requested packages survived defconfig ==="
-          for p in kmod-mt7915e kmod-mt7916-firmware zte-mtwifi-support wpad-openssl iw pciutils ethtool; do
-            grep -q "CONFIG_PACKAGE_${p}=y" .config || echo "WARNING: $p not in .config"
+          for p in kmod-mt7915e kmod-mt7916-firmware zte-mtwifi-support wpad-openssl iw pciutils ethtool \
+                   kmod-zte-npu kmod-zte-npu-pon kmod-zte-direct-ge kmod-zte-fnoffload; do
+            grep -q "CONFIG_PACKAGE_${p}=y" .config || { echo "FATAL: $p missing from .config"; exit 1; }
           done
+          echo "OK: NPU + flowtable offload selected"
 
       - name: Download sources
         run: make download -j8 || make download -j1
@@ -88,6 +97,10 @@ jobs:
           ls -lh bin/targets/zte/zx279133/ || true
           cp bin/targets/zte/zx279133/*g7615v2*initramfs*.itb artifacts/ 2>/dev/null || true
           cp bin/targets/zte/zx279133/*g7615v2*squashfs-sysupgrade.bin artifacts/ 2>/dev/null || true
+          cp bin/targets/zte/zx279133/*g7615v2.manifest artifacts/ 2>/dev/null || true
+          echo "=== verify NPU offload actually shipped ==="
+          grep -E 'kmod-zte-(npu|npu-pon|direct-ge|fnoffload)' artifacts/*.manifest || echo "WARNING: npu pkgs missing in manifest"
+          test -f bin/targets/zte/zx279133/packages/fnoffload.ko && echo "fnoffload.ko present" || true
           echo "=== artifacts ==="
           ls -lh artifacts/
 
